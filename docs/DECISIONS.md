@@ -15,14 +15,21 @@ Reasoning:
 - Kakit reviews/merges; neither agent pushes directly to main without his say-so.
 - Muse access: Kakit provides repo access (clone URL + token via secure entry, never in chat) or syncs the repo into the Muse workspace.
 
-## Database & deployment (recommended)
-- **Database**: Neon Postgres (free tier, serverless, branching) or Turso (SQLite-compatible, free tier). Postgres preferred if writing/speaking JSON grading data grows. Local dev: SQLite or Neon branch; schema via Drizzle migrations, portable.
-- **Deploy**: Vercel (Next.js native, free hobby tier) or Cloudflare Pages+Workers. "GPT site" (ChatGPT Sites) is not a general app host with own DB/backend — do not target it; if Kakit meant something else, clarify before building.
-- **Auth**: single-user; simple password/session or GitHub OAuth restricted to Kakit's account. No public sign-up.
-- **Audio files**: object storage (Cloudflare R2 free tier / Vercel Blob) or repo public assets for MVP seed set.
-- **LLM**: provider TBD by Kakit (grading + question generation); key in host env vars only.
+## Database & deployment — decided 2026-12-18: Cloudflare
+Kakit chose Cloudflare over Vercel+Neon after comparing options (Cloudflare all-in-one, Supabase, Hetzner VPS, Railway/Render).
+- **Frontend**: Cloudflare Pages (static assets, unmetered).
+- **Backend**: Cloudflare Workers (V8 isolates at the edge, Web APIs, not full Node.js; free tier 100k requests/day, tight CPU-time limit — this app is I/O-bound: DB reads/writes, MP3 serving, LLM API calls, so it fits).
+- **Framework**: Hono for API + React/Svelte frontend, or SvelteKit. Avoid Next.js-on-Workers adapter friction unless justified. Codex must write Workers-compatible code (bindings, not connection strings; no Node-only modules without compat check).
+- **Database**: Cloudflare D1 (SQLite; free 5 GB total, 5M rows read/day, 100k written/day). Schema via Drizzle migrations.
+- **Audio files**: Cloudflare R2 (10 GB free, no egress fees). Listening MP3s are pre-generated (Piper ru_RU-irina-medium) and uploaded; never generate TTS inside a Worker.
+- **Cron**: Workers Cron Triggers (5 free) for SRS review reminders.
+- **Auth**: single-user; simple password/session or GitHub OAuth restricted to Kakit's account. No public sign-up. Cloudflare Access is an option.
+- **LLM**: OpenAI recommended (Kakit already uses Codex): cheap model (GPT-6 Luna class) for question generation/validation, mid model (GPT-6.2 Sol class) for writing grading. Provider-agnostic client; key in Worker secrets only, never committed.
+
+## Repo
+- Created by Kakit: **Kit-Law-42/TRKI-2-exam-practice** (private). Muse has access via GitHub connector (verified 2026-12-18); handoff docs pushed as first commit.
+- Codex connects separately with its own GitHub authorization.
 
 ## Still open
-- LLM provider choice
-- GitHub repo creation + access for Muse
-- Domain (optional; default host subdomain fine for MVP)
+- LLM provider final confirmation (OpenAI recommended)
+- Domain (optional; default *.pages.dev subdomain fine for MVP)

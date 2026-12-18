@@ -1,11 +1,14 @@
 # Architecture
 
-## Stack (recommended, Codex may justify alternatives)
-- TypeScript, Next.js (App Router) or SvelteKit; server actions/API routes for grading and SRS.
-- SQLite + Drizzle ORM (MVP; schema portable to Postgres).
+## Stack (decided 2026-12-18: Cloudflare — see DECISIONS.md)
+- TypeScript. Frontend on Cloudflare Pages (React or Svelte); API as Cloudflare Workers with Hono (or SvelteKit fullstack on Workers).
+- Workers runtime = V8 isolates, Web APIs, not full Node.js. Check Node-compat per dependency; use bindings for D1/R2, no connection strings.
+- Database: Cloudflare D1 (SQLite) + Drizzle ORM migrations.
 - Tailwind CSS. Dark mode.
-- Audio: static MP3 files in object storage or repo `public/audio` for MVP.
-- LLM: provider-agnostic server-side client, key via env (`LLM_API_KEY`, `LLM_MODEL`).
+- Audio: pre-generated MP3 in Cloudflare R2, served via Worker or public R2 URL. Never generate TTS inside a Worker (CPU limits).
+- LLM: provider-agnostic server-side client (OpenAI recommended: cheap model for generation/validation, mid model for grading), key via Worker secrets (`LLM_API_KEY`, `LLM_MODEL`). LLM calls are I/O-bound and fit Workers CPU limits.
+- Cron: Workers Cron Triggers for SRS reminders.
+- Local dev: Wrangler (`wrangler dev`) with local D1/R2 emulation; `wrangler deploy` / Pages git integration for production.
 
 ## Data model (core tables)
 - `questions`: id, exam_profile, section (grammar|reading|listening|writing|speaking), type, stem, options JSON, answer_key, explanation_yue, grammar_tags JSON, difficulty, source, validation_status, created_at
