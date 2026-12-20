@@ -1,4 +1,4 @@
-# AGENTS.md — rules for the implementing agent (Codex)
+# AGENTS.md — rules for all agents
 
 ## User
 Kakit: Cantonese speaker from Hong Kong, data engineer, lives in Reutlingen. UI explanations in Cantonese (Traditional Chinese). Russian content must be correct B2-level Russian — if unsure of a grammar answer, do not ship the question.
@@ -20,5 +20,13 @@ In Cantonese UI text, use the English word "send" for sending messages; do not u
 
 ## Workflow
 - Work phase by phase per docs/TASKS.md; do not start Phase 3 before Phase 1 acceptance passes.
-- Commit per task with clear messages; the user wants to learn from the repo history.
 - When a spec point is ambiguous, choose the exam-faithful option and note it in docs/DECISIONS.md of the built repo.
+
+## Git workflow
+
+This file is the authoritative source for the Git workflow and applies to all agents.
+
+- Never develop on or push directly to `main`. Use a dedicated branch and a separate Git worktree for each feature, fix, or refactor. Name the branch `feature/<name>`, `fix/<name>`, or `refactor/<name>`.
+- The Tech Lead owns implementation, commits, and pushes. For each task, the Tech Lead automatically commits meaningful milestones using clear Conventional Commit messages and pushes completed changes to the task branch.
+- QA independently validates the exact pushed commit SHA. The Solution Architect reviews the same SHA for architectural compliance. Both checks must pass before the Tech Lead creates a GitHub pull request targeting `main`. If the pushed SHA changes, both checks must pass again for the new SHA.
+- Never merge into `main` without explicit Kit approval. Never force-push or delete branches without Kit approval.

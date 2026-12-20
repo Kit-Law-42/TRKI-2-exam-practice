@@ -6,13 +6,13 @@
 ## Space vs standalone repo — decided: standalone repo
 Reasoning:
 - Muse Space: fastest to build, Muse maintains it, integrates with his news Space audio — but code/DB live inside Muse, no Git repo, Codex cannot participate, export is limited.
-- Standalone repo: real Git history (Kakit wants to learn), both Muse and Codex can develop via branches/PRs, portable hosting, own database. Cost: Kakit owns deployment and API keys.
+- Standalone repo: real Git history (Kakit wants to learn), collaboration through task branches and pull requests, portable hosting, own database. Cost: Kakit owns deployment and API keys.
 - Kakit's requirement: database + codebase that both Muse and Codex can work on → standalone repo wins.
 
 ## Collaboration model
 - Private GitHub repo is the single source of truth.
-- Muse and Codex both work on branches, merge via PR; AGENTS.md in repo root governs both.
-- Kakit reviews/merges; neither agent pushes directly to main without his say-so.
+- The root [AGENTS.md](../AGENTS.md#git-workflow) governs all agents and defines the Git responsibilities of the Tech Lead, QA, and Solution Architect.
+- Changes reach `main` through GitHub pull requests. Direct pushes to `main` are prohibited, and merging into `main` requires explicit Kit approval.
 - Muse access: Kakit provides repo access (clone URL + token via secure entry, never in chat) or syncs the repo into the Muse workspace.
 
 ## Database & deployment — decided 2026-12-18: Cloudflare
