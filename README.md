@@ -1,25 +1,22 @@
-# Russian B2 Exam Practice — Codex Handoff
+# Russian B2 Exam Practice
 
-## Purpose
-Build a Russian B2 exam practice web app for Kakit (Hong Kong Cantonese speaker, lives in Reutlingen, Germany; learning Russian and German at B2). Explanations in Cantonese (Traditional Chinese), exam content in Russian, German glosses where helpful.
-
-## Important constraint
-This started as a Muse "Space" idea. Muse Spaces are hosted inside Muse and are NOT a Git repo Codex can clone. Therefore this handoff targets a **standalone web app** (own repo, own DB) that Codex builds and Kakit deploys anywhere. Do not assume access to Muse internals, the daily-news Space, or its database. Integration points are documented as optional APIs in docs/ARCHITECTURE.md.
-
-## Read order for Codex
-1. AGENTS.md — working rules
-2. docs/SPEC.md — product specification
-3. docs/ARCHITECTURE.md — stack, data model, update mechanism
-4. docs/TASKS.md — phased task list with acceptance criteria
-5. prompts/ — AI generation/grading prompt templates
+A standalone, single-user study app for Kakit. Exam content is in Russian at B2 level, explanations and UI copy are in Cantonese (Traditional Chinese), and vocabulary can include German glosses. The app owns its database and has no dependency on Muse or the daily-news Space. See [optional integrations](docs/ARCHITECTURE.md#optional-integrations).
 
 ## Exam target
-Default: TRKI-2 (ТРКИ-2, Russian official B2): лексика/грамматика, чтение, аудирование, письмо, говорение.
-Keep exam profile configurable (`exam_profile: trki2 | telc_b2`) so telc Русский язык B2 can be added without schema changes. Kakit has not confirmed which exam; build TRKI-2 first.
 
-## Definition of done (MVP)
-- Five practice modules working with seeded, validated questions
-- Mistake book + vocabulary spaced repetition
-- Dashboard with per-section accuracy and weak grammar points
-- One timed mock exam flow
-- All acceptance criteria in docs/TASKS.md Phase 1–2 passing
+Kakit confirmed TRKI-2 (ТРКИ-II, B2): лексика и грамматика, чтение, аудирование, письмо, говорение. Pushkin Institute materials are the provisional design reference while the actual provider and delivery format are open. Phase 2 mock results report sections and feedback, including a typed-speaking proxy, without an aggregate score or pass estimate. The profile model leaves room for future providers or exams. A telc profile requires a separate decision. See [exam reference and app assumptions](docs/SPEC.md#5-mock-exam) and [Phase 0.4 decisions](docs/DECISIONS.md#phase-04-approved-decisions).
+
+## Read order
+
+1. [AGENTS.md](AGENTS.md) for working and Git rules.
+2. [Product specification](docs/SPEC.md) for learner behavior and exam provenance.
+3. [Decisions](docs/DECISIONS.md) for approved decisions, proposals and owners.
+4. [Architecture](docs/ARCHITECTURE.md) for the logical schema and service contracts.
+5. [Tasks and acceptance](docs/TASKS.md) for phase gates and planned checks.
+6. [Prompt templates](prompts/) and the [pending prompt changes](docs/ARCHITECTURE.md#pending-prompt-changes) before generation, validation or grading is implemented.
+
+## MVP completion
+
+- Phase 1 delivers reviewed content, grammar, reading and listening practice, a mistake book and dashboard.
+- Phase 2 adds writing, typed speaking, daily SM-2 reviews for mistakes and vocabulary, and a timed TRKI-2-style mock.
+- All [Phase 1 and 2 acceptance criteria](docs/TASKS.md) pass. This repository stage specifies requirements and architecture. Setup commands and environment variables belong in the README once the app is built, with one-command deployment as the goal.

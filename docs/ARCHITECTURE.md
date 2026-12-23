@@ -1,39 +1,115 @@
 # Architecture
 
-## Stack (decided 2026-12-18: Cloudflare — see DECISIONS.md)
-- TypeScript. Frontend on Cloudflare Pages (React or Svelte); API as Cloudflare Workers with Hono (or SvelteKit fullstack on Workers).
-- Workers runtime = V8 isolates, Web APIs, not full Node.js. Check Node-compat per dependency; use bindings for D1/R2, no connection strings.
-- Database: Cloudflare D1 (SQLite) + Drizzle ORM migrations.
-- Tailwind CSS. Dark mode.
-- Audio: pre-generated MP3 in Cloudflare R2, served via Worker or public R2 URL. Never generate TTS inside a Worker (CPU limits).
-- LLM: provider-agnostic server-side client (OpenAI recommended: cheap model for generation/validation, mid model for grading), key via Worker secrets (`LLM_API_KEY`, `LLM_MODEL`). LLM calls are I/O-bound and fit Workers CPU limits.
-- Cron: Workers Cron Triggers for SRS reminders.
-- Local dev: Wrangler (`wrangler dev`) with local D1/R2 emulation; `wrangler deploy` / Pages git integration for production.
+The Cloudflare platform choice is recorded in [DECISIONS.md](DECISIONS.md#database--deployment--decided-2026-12-18-cloudflare). The logical model and service designs below are proposed for implementing the [approved product decisions](DECISIONS.md#phase-04-approved-decisions). They describe interfaces and invariants for future phases.
 
-## Data model (core tables)
-- `questions`: id, exam_profile, section (grammar|reading|listening|writing|speaking), type, stem, options JSON, answer_key, explanation_yue, grammar_tags JSON, difficulty, source, validation_status, created_at
-- `texts`: id, kind (reading|listening), title, body, audio_url, transcript, source
-- `question_texts`: question_id, text_id (reading/listening items belong to a text)
-- `attempts`: id, question_id, session_id, chosen_answer, is_correct, time_ms, mode (practice|exam|review), created_at — append-only
-- `sessions`: id, kind (drill|weak|section|mock), section, started_at, finished_at, score JSON
-- `mistakes`: id, question_id, attempt_id, grammar_tags JSON, srs_due_at, srs_interval, srs_ease, lapses, resolved_at
-- `vocab`: id, word, stress_form, meaning_yue, gloss_de, example_ru, srs_due_at, srs_interval, srs_ease, created_at
-- `writing_submissions`: id, prompt_id, draft, graded JSON (rubric scores, corrections, rewrite), created_at
-- `mock_results`: id, session_id, section_scores JSON, passed_estimate, created_at
+## Stack
 
-## SRS
-SM-2 minimum; FSRS preferred if a maintained TS lib fits. One scheduler service used by mistakes + vocab. Due queue endpoint returns today's items mixed.
+- TypeScript with Cloudflare Pages for the static frontend (React or Svelte) and a Hono Workers API, or SvelteKit on Workers. Tailwind and dark mode. Check dependencies against Workers Web APIs and Node compatibility. Use D1/R2 bindings and Drizzle migrations. Use Wrangler's local D1/R2 emulation for development.
+- Store pre-generated MP3s as immutable objects in private R2. Store the object key and media metadata in D1. Return a gated Worker media URL and stream clipped ranges or segments. Generate Russian TTS outside Workers.
+- Use a provider-agnostic grading and content-review client on the server. Keep prompts in [prompts/](../prompts/) and validate structured outputs with Zod. Load `LLM_API_KEY` and model configuration such as `LLM_MODEL` from environment bindings. Use Cron Triggers for optional reminders later. Review dates do not depend on a scheduled job.
 
-## Question pipeline
-`generate (LLM, prompts/generate-questions.md)` → `validate (LLM second pass, prompts/validate-questions.md)` → `review queue UI (approve/reject/edit)` → `publish`. Only `validation_status=approved` questions serve in exam/mock mode; practice may use approved only too (keep it simple and safe).
+## Logical schema
 
-## Grading
-Server action takes submission + rubric prompt (prompts/grade-writing.md), returns strict JSON schema; validate with zod; on parse failure retry once, then surface error honestly (never fabricate a score).
+`PK` denotes a primary key, `FK` a foreign key, and `UQ` a uniqueness constraint. All learner data is scoped to the authenticated learner. Times for deadlines, attempts and grades are UTC instants. SRS due dates are date-only values. Default judgments about active records come from projections over append-only evidence.
 
-## Optional integrations (later, not MVP)
-- Daily news Russian texts import (manual paste first).
-- Telegram daily review reminder (bot token via env; Kakit already runs a Telegram news channel).
-- Alexa playback of listening items (he is setting up a private Alexa skill for news audio; reuse pattern later).
+| Entity | Keys, values and relationships |
+| --- | --- |
+| `learner` | `learner_id` PK, authenticated identity, configured IANA study timezone. One learner account for MVP. |
+| `exam_profile`, `ruleset_version` | Profile PK and stable code UQ. Ruleset PK, profile FK and revision UQ per profile. Immutable provider/source references, provisional flag, ordered section blueprint, limits, scoring/rubric policy, and disclosure rules. An updated profile publishes a new ruleset version. |
+| `question`, `question_revision`, `topic`, `question_revision_topic` | Stable question PK and profile FK. Revision PK with question FK and UQ(question, revision number). Revision includes section, type, stem, options, key or rubric version, Cantonese explanation, difficulty and source. Topic PK and stable code UQ. Join PK(question revision, topic). |
+| `stimulus`, `stimulus_revision`, `stimulus_question` | Stable passage/recording PK. Stimulus revision PK, stimulus FK and UQ(stimulus, revision number), text or transcript, provenance and content digest. Listening also pins R2 key, asset version/digest, duration and segmentation metadata. Join PK(stimulus revision, question revision). A revision of a reading/listening question has exactly one stimulus revision. A group can have multiple scored questions. |
+| `example_revision`, `rubric_version`, `prompt_version` | Distinct version PKs. Example links the exact question revision and holds reviewed B2 text and useful phrases. Rubric/prompt versions pin criteria, scale, template and output schema. A grader request binds these versions before processing. |
+| `validation_run`, `approval_event`, `publication_event` | Append-only evidence. Each evidence row has a PK and a subject constrained to an existing question, stimulus or example revision. Validation records stage, validator/model, output, compared answer and verdict, dependency manifest and time. Approval records reviewer, disposition, timestamp and exact revision/dependency digest. Publication references matching valid evidence and the subject. Active publication is a projection by stable ID. |
+| `study_session`, `session_section`, `session_stimulus`, `session_item` | Session PK, learner/ruleset FKs, mode and start time. Section PK, session FK and UQ(session, order) with opening/deadline instants and state version. Served stimulus occurrence PK links section and stimulus revision, with order and play limit. Item PK links section, exact question revision and optional served stimulus occurrence. UQ(section, item order); same-section membership and revision pair must match. These rows form the pinned manifest. |
+| `draft_version`, `session_event`, `final_submission` | Draft PK with served item FK and UQ(item, version), preceding draft FK, payload and server acknowledgment time. Session event PK links session and optional section, with UQ(session, sequence), actor/time and transition/reason. Final submission PK and session FK UQ, with pinned accepted answers. Incomplete sessions retain draft and event history and cannot create a final submission. |
+| `response_version`, `attempt`, `attempt_judgment`, `mistake` | Response PK, served item FK, UQ(item, version), base draft/preceding response linkage and optional final submission FK. Attempt PK and response FK UQ, with mode, trusted timestamp and elapsed time. Judgment PK, attempt FK, outcome, frozen key/rubric and optional supersedes FK. Mistake PK references an incorrect judgment UQ and stores the served key, selected answer and topic references. |
+| `section_result_revision` | PK, final submission and section FKs, UQ(submission, section, revision number), input judgment/grade IDs, rubric/weights and optional supersedes FK. Status can be scored, pending, unavailable or unscored as applicable. A Phase 2 result has only section-level values. |
+| `grade_request`, `grade_event` | Request PK, response FK, rubric/prompt/schema versions, model configuration and optional parent request FK constrained to the same response. Grade event PK, request FK and UQ(request, sequence), lease/generation, result or sanitized failure. Successful results retain criterion values, corrections, rewrite and priorities. |
+| `vocab_card`, `review_card`, `review_event` | Vocab PK, learner FK, source item/revision link where relevant, Russian form/stress, Cantonese meaning, example and optional German gloss. Review card PK with exactly one source FK (stable question for mistakes, or vocab card), learner FK and UQ per learner/source. Review event PK, card FK, UQ(card, sequence), rating, scheduler version, local review date, prior/next ease, streak, lapses, interval and due date. |
+| `playback_grant`, `playback_event`, `operation_receipt` | Grant PK and served stimulus FK, ordinal, media revision and expiry. UQ(stimulus occurrence, ordinal) for consumed plays. Playback event PK, grant FK and UQ(grant, sequence), lease identity, checkpoints and disposition. Receipt PK scoped by learner, operation, resource and client idempotency key (UQ), with canonical request fingerprint and committed result reference. |
 
-## Version control
-Real Git repo (this is the point of the handoff): conventional commits, README with setup, `.env.example`, seed script idempotent.
+Use composite foreign keys or equivalent transactional checks for same-session, same-learner and exact-revision joins. Index current publication and revision eligibility, served items by session/section, judgments/attempts by mode, time and question/topic, review projections by learner and due date, and grade/playback events by parent and sequence. A content or grading correction appends an explicit successor to the affected revision/result/judgment. Preserve original versions and show which successor is currently effective. Retirement prevents future selection while preserving the original history and preventing orphaned media for open sessions.
+
+## Services and durability
+
+Names describe operations. Route paths and exact transport are implementation choices.
+
+| Service | Input, result and guards |
+| --- | --- |
+| Select and start session | Accept mode, profile/section and operation key. Resolve the current published eligible revisions, pin the ruleset and selected ordering, and return a public manifest with the current authoritative state/time. Start a timed section once, with a locked deadline; opening the next section is its own guarded transition. |
+| Save or answer | Accept session/item, expected version, payload and operation key. Practice answer commits response, attempt, judgment and optional mistake together and returns post-answer feedback. A mock write appends a draft version and returns its acknowledgment and authoritative time, without keys, scores or explanations. |
+| Read session and finalize | Return last acknowledged draft versions, remaining time and state after reconciling expired deadlines. Accept explicit submit with a state version and operation key. Lock final accepted versions and create one final submission for the session. Materialize objective attempts/judgments/mistakes and assign productive grading against pinned versions, atomically or via durable work anchored to that submission. |
+| Read feedback and transcripts | Check committed practice answer or served-group completion as applicable. For exam sessions, check committed final submission and the exact occurrence. Return the pinned reviewed feedback/examples from the server. Incomplete mocks disclose only recovery/status information. |
+| Analytics and drill selection | Accept a server-derived as-of instant and the learner's profile. Return attempt counts, per-section metrics, weak topics with their distinct denominators, and Phase 1 readiness/Phase 2 due totals. Use [the proposed ranking](SPEC.md#3-dashboard-and-weak-point-drills-d02). Keep the selected question list stable over reloads. |
+| Review queue and rating | Return the due cards and current projection version. Accept card, expected version, rating and operation key. Commit exactly one review event and its due state together. Return the next due date. |
+| Media start, progress and resume | Check current section, exact served stimulus, limit, lease and deadline. Return a bounded grant or continuation and safe media URL. Acknowledge only validated checkpoints and keep play consumption tied to the grant ordinal. |
+| Grading request, status and retry | Accept the saved response and operation key. Return a durable request ID or its current state. Retry a failed practice request by linking another request to the same response. Validate mock final-submission access before returning status/results/examples. |
+| Validate, approve and publish | Accept immutable revision IDs and their dependency manifest. Persist blind solve, review, human approval and publication as distinct actions. Seed publication and Phase 3 admin publication go through the same gate. |
+
+- Each mutating request has a client-generated operation key. Identical replay returns the prior committed receipt, including after reload or loss of the response. A changed payload with the same key returns a conflict. For a different key, natural uniqueness and expected versions still guard duplicate submit, rating, mistake and play creation. Enforce one committed objective answer per served item and one final mock response per item. Editing and explicitly resubmitting a productive practice response adds a version. Scope keys to learner, resource and operation so unrelated work cannot collide.
+- Use authoritative primary reads and guarded D1 mutations. A D1 batch can apply related writes atomically. A conditional guard must prevent all dependent side effects when it loses, either by keyed predicates on dependent statements or by rolling the batch back on an enforced conflict. Avoid read-then-write decisions without a write guard. If processing is deferred, persist the intent with the receipt and use uniquely keyed, retryable consumers. [Cloudflare D1 transaction guidance](https://developers.cloudflare.com/d1/sql-api/sql-statements/), [D1 Workers API](https://developers.cloudflare.com/d1/worker-api/d1-database/)
+- Deadline policy (OD05): use the server clock in the commit gate. With `now >= deadline`, answers lock to acknowledged versions, and media grants expire. Display a countdown using the server deadline. Reload, another tab, offline time and client time changes never extend it. A section timeout locks that section, while final review requires a committed final submission. First reconcile locked or incomplete state before processing any reconnect command.
+- Proposed offline behavior (OD05): surface offline and unsynced states. Keep unacknowledged edits in the current page while offline. On reconnect before the deadline, refresh server versions and retry eligible edits with their original operation keys. Reject stale or late saves, and offer unsynced text back to the learner where available. On reload, rehydrate acknowledged versions and show that unacknowledged edits may be missing. If final submission was committed but its response was lost, retry returns that submission. A new offline attempt cannot fetch media or open another timed section.
+
+## Content publication
+
+1. Draft or import with provenance and stable seed IDs. Freeze the exact revision and dependency set, including text/transcript and media asset where applicable. For productive items, include the rubric and review any example against its prompt.
+2. Independently solve objective items in a fresh AI validation request. Provide the stem, options, instructions and relevant source stimulus. Omit the draft key, Cantonese explanation, author rationale and fields that reveal the answer. Save the validator's independently chosen answer, rationale and ambiguity finding. For productive prompts, run an independent answerability, genre, B2 and rubric-fit check.
+3. Compare the blind answer with the author key in a separate step, then review the Cantonese explanation and distractors against the verified solution. Check coherence across a shared stimulus and its served scored items. For listening, review the actual MP3 against the transcript, including intelligibility, and confirm the questions are answerable from the playback. Reject a mismatch, ambiguity, unsuitable Russian or an explanation that leaks another served answer.
+4. A qualified human reviews the exact versions and evidence and records approval or rejection. Before the Phase 3 UI, the proposed Phase 1 method is a versioned offline approval manifest consumed by the idempotent seed publication service. Record reviewer, timestamp, decision and exact revision/dependency digest. Publish each group only with matching eligible revisions and at least one approved scored question. Reject a direct publish call if evidence is missing, stale or tied to a different revision. Never generate and serve directly in exam mode.
+5. Any material edit creates a new revision and repeats affected checks. A corrected transcript, passage or replaced MP3 requires fresh evidence for dependent question revisions before they can be paired to the new stimulus. Old sessions retain their pinned membership and versions. Re-running seed import on unchanged approved content produces the same revisions and publications.
+
+The server gates the practice transcript on all scored session items for the same served stimulus occurrence, subject to OD03. Neither a client-side completed flag nor requests for a sibling group unlock it. In a mock, only final submission unlocks transcript and review resources.
+
+## Daily review scheduling
+
+D05 approves the daily SM-2 approach and the four named ratings. The following candidate version (OD04) defines the mappings and dates for acceptance fixtures. It uses the interval sequence and ease relationship from the original algorithm with a daily queue and a defined reset policy. [Piotr Woźniak's SM-2 description](https://www-beta.supermemo.com/archives1990-2015/english/ol/sm2)
+
+- Use the learner's study timezone (proposed default `Europe/Berlin`). Derive `today` from server time in that zone. A card is due when its stored local date is on or before `today`. A daily interval adds calendar days to the actual local review date, including across daylight-saving changes. Keep stored dates stable if the timezone is changed.
+- Phase 1 counts distinct ready mistake cards without scheduler state. Create the first-review eligibility once on first committed mistake. Subsequent errors on that question stay in history. Phase 2 initializes eligible old cards using their original ready date and new mistake and vocabulary cards as due on the date they are created. Unreviewed and overdue cards share the same queue, ordered by due date then stable card ID.
+- Start with ease 2.50 and no successes. Propose Again = 2, Hard = 3, Good = 4, Easy = 5. Again records a lapse, resets consecutive successes to zero, keeps ease and schedules one calendar day ahead. A passing rating adds a success and updates ease to `max(1.30, ease + 0.10 − (5 − q) × (0.08 + (5 − q) × 0.02))`. The first and second successes schedule 1 and 6 days. Later successes use the ceiling of the previous interval times the updated ease. Use exact hundredths for ease and calculate rounding consistently. Same-day relearning is outside this candidate.
+- Append the accepted rating and resulting scheduler state. Derive latest due projections from committed events. A fresh mistake can add another historical event without resetting a scheduled card under this proposal. Competing ratings against one card version allow only one committed transition.
+
+## Exam playback and recovery
+
+- The media service verifies learner, section state/deadline, exact stimulus occurrence, immutable asset and active grant. A start consumes a count once when a grant is committed, so a dropped start response can recover the same grant by idempotency key. A grant is limited to one active lease and this occurrence/play ordinal. A new tab can recover that grant only through the server transition and the old lease is superseded. The media route serves only bytes authorized by the active grant's current window. Practice replay uses a separate permission check.
+- Proposed OD06: bound delivery to short independently resumable segments or verified frame/time ranges. The Worker validates monotonic playback acknowledgments against the active lease, asset version, previously served media window and allowed progression. Persist a checkpoint at a resumable boundary. The last acknowledged position alone is insufficient if later audio may have been presented. A player may provide corroborating progress, but the service accepts recovery only when it can establish a boundary with no replay or skip of an uncertain span. It never trusts a bare client timestamp. Resume the same grant from that boundary with no new count and the original deadline. R2 range support supplies bytes; it does not establish what the learner heard. [R2 ranged requests](https://developers.cloudflare.com/r2/api/workers/workers-api-usage/#handle-range-requests)
+- If a final play lacks a verified checkpoint, or its section deadline expires before recovery or while that interrupted play is still unfinished, revoke access, persist an incomplete event and offer a fresh mock with a different session ID. An attempt to reopen a dead grant cannot grant a free replay. A normal fully presented final play leaves the section eligible to submit under the usual timing rules. Enforce expiry on media requests and stop the app player at the deadline. The supported browser player must prove checkpoint and stale-lease behavior in a Phase 2 spike. Media already delivered to a client is inherently observable there.
+
+## Grading and recovery
+
+- Save the draft or response before any LLM call. A practice submission commits a learner attempt once. A mock freezes responses at final submission and then creates grading requests. A request pins the saved response, rubric version, prompt version, schema version and provider/model configuration. Perform deterministic shape, range and cardinality validation with Zod before accepting grades. Use the reviewed rubric to calibrate scoring and reject unsupported or fabricated feedback claims during evaluation.
+- Proposed OD07: the grading contract returns the five scored criteria where applicable, actual corrections with Cantonese explanations, a preserving-meaning rewrite and a zero-to-three-entry priorities array. Render the Cantonese explicit-none state for an empty success array. A provider timeout, unavailable model or bad output remains a failure after bounded recovery. A one-time parse retry may run within the same request and records another execution event. No grade value is written for a failed execution.
+- Persist a request and bounded claim lease with generation before calling the provider, so disconnects can be reconciled on the next authenticated read or by a future bounded background consumer. Only the current claim generation can append a terminal grade event. Stale callbacks and replays cannot publish another grade. On a practice failure, show an error and blank grade and offer the existing reviewed example for the pinned prompt revision, if available. A learner retry creates a linked grade request and preserves the same response and attempt IDs. A later successful result or a correction appends a new result revision tied to its source request. Keep prior results visible as history. Mock examples and grading review data remain sealed until final submission.
+
+## Pending prompt changes
+
+The existing files are drafts. Resolve these mismatches before using the relevant template in a live workflow.
+
+| Prompt | Pending contract changes |
+| --- | --- |
+| [generate-questions.md](../prompts/generate-questions.md) | Grammar-only output omits provenance, immutable revision/manifest identity, stimulus linkage and productive prompt metadata. The generation adapter needs these fields or must attach them from controlled inputs. Reading, listening and productive generation need separate contracts if enabled in Phase 3. |
+| [validate-questions.md](../prompts/validate-questions.md) | “Without looking at answer_index first” in a single payload does not create blind validation. Require separate redacted solve and key/explanation review, record independent answer and evidence, cover group/asset and productive checks, and keep human approval and publication as separate server gates. Needed for Phase 1 initial item validation and Phase 3 generation. |
+| [grade-writing.md](../prompts/grade-writing.md) | The three illustrated `top_issues_yue` entries can encourage padding. Specify zero to three genuine priorities and explicitly define the empty success case. Define a typed-speaking variant and calibrate versioned rubrics against reviewed work. Replace generic pass language with rubric-only output. Model-produced rewrites stay separate from the independently reviewed fallback example. Needed before Phase 2 grading. |
+
+## Privacy and deployment
+
+- Use one private authenticated identity, with no public signup, analytics or third-party trackers. Keep private routes/media behind authenticated authorization, apply `Cache-Control: no-store` to learner/exam responses, and keep secrets, keys and transcripts out of client assets and logs. Review cookie/session handling and cross-origin permissions when choosing auth (OD08). [Cloudflare R2 public access and caching](https://developers.cloudflare.com/r2/buckets/public-buckets/)
+- Give an LLM the minimum necessary response and grading context. Exclude account identifiers and unrelated history. Feature owners confirm provider retention, application retention and access boundaries before enabling LLM processing on real submissions. Keep normal telemetry to operational errors with redaction, without capturing drafts, answers, grants or feedback. Use append-only corrections for study history.
+- Document one-command deployment, prerequisites, local Wrangler setup, environment variables, and idempotent seed use when building the app. Follow [AGENTS.md](../AGENTS.md#git-workflow) for Git review gates.
+
+## Feasibility and risks
+
+The design fits the stack at the service level. D1 supports guarded atomic writes, and Workers can stream private R2 media. Functionality, device behavior, costs and free-plan headroom need measurement before acceptance. Keep LLM requests outside database batches. D1 query/batch limits, Workers CPU and request limits, and cancellation on disconnect constrain scoring and recovery. A durable request record is necessary even if the first call is synchronous. [D1 limits](https://developers.cloudflare.com/d1/platform/limits/), [Workers limits](https://developers.cloudflare.com/workers/platform/limits/)
+
+| Risk | Owner and validation |
+| --- | --- |
+| Actual provider differs from provisional sources, or bank has too few reviewed items for the selected blueprint. | Kakit and Solution Architect confirm provider and scope. QA compares the versioned blueprint against primary materials and counts unique eligible items before Phase 2. |
+| Human and independent AI review capacity, ambiguous questions, wrong Cantonese explanations, or uncertain source/asset rights delay the initial bank. | Tech Lead and human content reviewer secure sources, record evidence, and reject uncertain revisions before Phase 1 publication. |
+| Device buffering or reconnect yields an unverifiable playback position. | Tech Lead and QA spike iOS/Android and desktop media support. Exercise network loss, reload and lease races. Use the approved incomplete path whenever a safe resume cannot be established. |
+| D1 batch/CPU limits, stale writes or duplicate requests undermine finalization, deadlines or review dates. | Tech Lead and QA test concurrency, deadline gates, retryable jobs and full-sized timings against local emulation and a target environment before the affected phase exits. |
+| LLM schema drift, insufficient grading quality, timeout, privacy or cost. | Kakit and Tech Lead evaluate provider terms, benchmark representative reviewed examples, bound timeouts and verify retry/error disclosure before Phase 2. |
+
+## Optional integrations
+
+Manual daily-news text import can come first. An API for the daily-news Space depends on access and approval. Telegram review reminders and Alexa playback are later optional integrations. Alexa must respect session playback gates if ever used for exam-mode content.
