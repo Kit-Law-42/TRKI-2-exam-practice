@@ -21,6 +21,7 @@ In Cantonese UI text, use the English word "send" for sending messages; do not u
 ## Workflow
 - Work phase by phase per docs/TASKS.md; do not start Phase 3 before Phase 1 acceptance passes.
 - When a spec point is ambiguous, choose the exam-faithful option and note it in docs/DECISIONS.md of the built repo.
+- Follow the [engineering verification guide](docs/VERIFICATION.md) for checks, evidence and review handoff.
 
 ## Git workflow
 
