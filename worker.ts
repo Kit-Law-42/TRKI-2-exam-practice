@@ -1,5 +1,5 @@
 // The adapter emits this entry during the build. Wrangler bundles the wrapper and entry together.
-import app from './.cloudflare/output/v1/workers/default/bundle/index.js';
+import app from '#adapter-worker';
 import { verifyOwner, type AccessConfig } from './src/lib/server/access';
 import { principal } from './src/lib/server/principal';
 

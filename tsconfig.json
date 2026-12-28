@@ -7,5 +7,5 @@
     "types": ["$app/types", "node"]
   },
   "include": ["src", "*"],
-  "exclude": ["src/service-worker"]
+  "exclude": [".cloudflare", "src/service-worker"]
 }

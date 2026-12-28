@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { Mp3Encoder } from '@breezystack/lamejs';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { chromium } from 'playwright-core';
+import { unstable_readConfig } from 'wrangler';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const run = promisify(execFile);
@@ -34,8 +35,8 @@ const keyId = 'local-proof-key';
 const foreignRow = randomUUID();
 const actionPath = '/?/append';
 
-function wrangler(args) {
-  return run(process.execPath, [wranglerCli, ...args, '--config', config], {
+function wrangler(args, configPath = config) {
+  return run(process.execPath, [wranglerCli, ...args, '--config', configPath], {
     cwd: root, env, timeout: 45_000
   });
 }
@@ -44,6 +45,79 @@ function blockedMutation(error) {
   const { text } = JSON.parse(error.stdout).error;
   return error.code === 1 && text.includes('proof_event is append-only') &&
     text.includes('SQLITE_CONSTRAINT_TRIGGER');
+}
+
+function d1(persisted, statement) {
+  return wrangler(['d1', 'execute', dbName, ...persisted, '--json', '--command', statement]);
+}
+
+async function d1Rows(persisted, statement) {
+  const { stdout } = await d1(persisted, statement);
+  return JSON.parse(stdout)[0].results;
+}
+
+const proofRows = 'SELECT learner_id, id, created_at FROM proof_event ORDER BY learner_id, id';
+
+async function checkAppendOnly(persisted, expected) {
+  const ownerId = expected.find((row) => row.learner_id === 'owner').id;
+  assert.deepEqual(await d1Rows(persisted, 'PRAGMA recursive_triggers'), [{ recursive_triggers: 0 }]);
+  await assert.rejects(d1(persisted,
+    `INSERT OR REPLACE INTO proof_event VALUES ('owner', '${ownerId}', 'replacement')`),
+  blockedMutation);
+  for (const column of ['rowid', '_rowid_', 'oid']) {
+    await assert.rejects(d1(persisted, `
+      INSERT OR REPLACE INTO proof_event (${column}, learner_id, id, created_at)
+      VALUES (19, 'replacement-owner', 'replacement-key', 'replacement')
+    `), (error) => error.code === 1 &&
+      JSON.parse(error.stdout).error.text.includes(`has no column named ${column}`));
+  }
+  await assert.rejects(d1(persisted,
+    "UPDATE proof_event SET learner_id = 'changed-owner', created_at = 'changed' WHERE learner_id = 'owner'"),
+  blockedMutation);
+  await assert.rejects(d1(persisted, "DELETE FROM proof_event WHERE learner_id = 'owner'"),
+    blockedMutation);
+  assert.deepEqual(await d1Rows(persisted, proofRows), expected, 'append-only owners, keys and times');
+}
+
+async function checkMigrationUpgrade(temp) {
+  const baseline = '0001_local_proof.sql';
+  const baselineDir = join(temp, 'baseline-migrations');
+  await mkdir(baselineDir);
+  await copyFile(join(root, 'migrations', baseline), join(baselineDir, baseline));
+  const baselineConfig = join(temp, 'wrangler.baseline.json');
+  const { name, compatibility_date, d1_databases } = unstable_readConfig({ config });
+  const binding = d1_databases.find((database) => database.database_name === dbName);
+  assert.ok(binding);
+  await writeFile(baselineConfig, JSON.stringify({
+    name,
+    compatibility_date,
+    d1_databases: [{ ...binding, migrations_dir: 'baseline-migrations', remote: false }]
+  }));
+  const persisted = ['--local', '--persist-to', join(temp, 'upgrade-state')];
+  const migrate = ['d1', 'migrations', 'apply', dbName, ...persisted];
+  const migrationNames = 'SELECT name FROM d1_migrations ORDER BY id';
+  await wrangler(migrate, baselineConfig);
+  assert.deepEqual(await d1Rows(persisted, migrationNames), [{ name: baseline }]);
+  await d1(persisted, `
+    INSERT INTO proof_event (rowid, learner_id, id, created_at) VALUES
+    (19, 'owner', 'upgrade-operation', '2000-01-02T00:00:00.000Z'),
+    (20, 'foreign', 'upgrade-foreign-operation', '2000-01-01T00:00:00.000Z')
+  `);
+  const originals = await d1Rows(persisted, proofRows);
+
+  await wrangler(migrate);
+  assert.deepEqual(await d1Rows(persisted, migrationNames), [
+    { name: baseline }, { name: '0002_protect_proof_event_append_only.sql' }
+  ]);
+  assert.deepEqual(await d1Rows(persisted, proofRows), originals, 'upgrade preserves every original row');
+  await checkAppendOnly(persisted, originals);
+  await d1(persisted, "INSERT INTO proof_event VALUES ('foreign', 'upgrade-operation', '2000-01-03T00:00:00.000Z')");
+  assert.deepEqual(await d1Rows(persisted, proofRows), [
+    originals[0],
+    { learner_id: 'foreign', id: 'upgrade-operation', created_at: '2000-01-03T00:00:00.000Z' },
+    originals[1]
+  ], 'post-upgrade insert with the same operation ID under another learner');
+  console.log('PASS upgraded 0001 state retains original owners, keys and times, denies replacements, update and delete, and accepts a new scoped insert');
 }
 
 function nonmusicalFixture() {
@@ -356,16 +430,14 @@ async function main() {
   const temp = await mkdtemp(join(tempRoot, 'proof-'));
   const state = join(temp, 'state');
   const persisted = ['--local', '--persist-to', state];
-  const sql = (statement) => wrangler([
-    'd1', 'execute', dbName, ...persisted, '--json', '--command', statement
-  ]);
   let stopWorker;
   try {
+    await checkMigrationUpgrade(temp);
     const fixture = nonmusicalFixture();
     const mp3 = join(temp, 'synthetic.mp3');
     await writeFile(mp3, fixture);
     await wrangler(['d1', 'migrations', 'apply', dbName, ...persisted]);
-    await sql(`INSERT INTO proof_event VALUES ('foreign', '${foreignRow}', '2000-01-01T00:00:00.000Z')`);
+    await d1(persisted, `INSERT INTO proof_event VALUES ('foreign', '${foreignRow}', '2000-01-01T00:00:00.000Z')`);
     const tokens = await signingFixtures();
     const port = await availablePort();
     const origin = `http://127.0.0.1:${port}`;
@@ -418,15 +490,11 @@ async function main() {
 
     await stopWorker();
     stopWorker = undefined;
-    await assert.rejects(sql("UPDATE proof_event SET created_at = 'changed' WHERE learner_id = 'owner'"),
-      blockedMutation);
-    await assert.rejects(sql("DELETE FROM proof_event WHERE learner_id = 'owner'"), blockedMutation);
-    const { stdout } = await sql('SELECT learner_id, id, created_at FROM proof_event ORDER BY learner_id');
-    assert.deepEqual(JSON.parse(stdout)[0].results, [
+    await checkAppendOnly(persisted, [
       { learner_id: 'foreign', id: foreignRow, created_at: '2000-01-01T00:00:00.000Z' },
       { learner_id: 'owner', id: row.id, created_at: row.createdAt }
-    ], 'local D1 rows after denials, write and replay');
-    console.log('PASS D1 contains exactly one owner row and the foreign sentinel; replay, denials, update and delete add no writes');
+    ]);
+    console.log('PASS fresh D1 contains exactly one owner row and the foreign sentinel after replays, denials and attempted replacements, update and delete');
 
     stopWorker = await start(configured, 'restart');
     const reloaded = await expectStatus(await client('/'), 200, 'page after process restart');

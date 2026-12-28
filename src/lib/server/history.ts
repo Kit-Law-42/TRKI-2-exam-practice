@@ -1,4 +1,4 @@
-import { asc, eq } from 'drizzle-orm';
+import { asc, eq, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/d1';
 import { primaryKey, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
@@ -17,8 +17,14 @@ export function readProof(db: D1Database, learnerId: string) {
 }
 
 export async function appendProof(db: D1Database, learnerId: string, id: string) {
+  // Skip replays before the insert trigger in the same statement as a new append.
   await drizzle(db).insert(events)
-    .values({ learnerId, id, createdAt: new Date().toISOString() })
-    .onConflictDoNothing({ target: [events.learnerId, events.id] })
+    .select(sql`
+      SELECT ${learnerId}, ${id}, ${new Date().toISOString()}
+      WHERE NOT EXISTS (
+        SELECT 1 FROM ${events}
+        WHERE ${events.learnerId} = ${learnerId} AND ${events.id} = ${id}
+      )
+    `)
     .run();
 }

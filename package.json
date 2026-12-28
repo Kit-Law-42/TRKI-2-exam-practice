@@ -3,7 +3,13 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "imports": { "#lib/*": "./src/lib/*.ts" },
+  "imports": {
+    "#lib/*": "./src/lib/*.ts",
+    "#adapter-worker": {
+      "types": "./worker-adapter.d.ts",
+      "default": "./.cloudflare/output/v1/workers/default/bundle/index.js"
+    }
+  },
   "engines": { "node": ">=24.24.0 <25" },
   "packageManager": "npm@11.21.3",
   "scripts": {
