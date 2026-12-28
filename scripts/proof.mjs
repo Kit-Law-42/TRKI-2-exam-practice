@@ -2,29 +2,21 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { copyFile, mkdir, readdir, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { Mp3Encoder } from '@breezystack/lamejs';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { chromium } from 'playwright-core';
-import { unstable_readConfig } from 'wrangler';
+import { proofEnvironment } from './proof-launch.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const run = promisify(execFile);
 const wranglerCli = join(root, 'node_modules/wrangler/wrangler-dist/cli.js');
-const config = join(root, 'wrangler.jsonc');
-const env = {
-  ...process.env,
-  WRANGLER_SEND_METRICS: 'false',
-  WRANGLER_HIDE_BANNER: 'true',
-  CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV: 'false',
-  CLOUDFLARE_INCLUDE_PROCESS_ENV: 'false',
-  CI: 'true'
-};
 const dbName = 'trki-local-foundation';
 const mediaPath = '/media/proof.mp3';
 const dataPath = '/__data.json?x-sveltekit-invalidated=11';
@@ -35,10 +27,37 @@ const keyId = 'local-proof-key';
 const foreignRow = randomUUID();
 const actionPath = '/?/append';
 
-function wrangler(args, configPath = config) {
-  return run(process.execPath, [wranglerCli, ...args, '--config', configPath], {
-    cwd: root, env, timeout: 45_000
+function wranglerArgs(runtime, args, configPath = runtime.config) {
+  return [wranglerCli, ...args, '--config', configPath, '--env-file', runtime.emptyEnv];
+}
+
+function wrangler(runtime, args, configPath) {
+  return run(process.execPath, wranglerArgs(runtime, args, configPath), {
+    cwd: runtime.cwd, env: runtime.env, timeout: 45_000
   });
+}
+
+async function prepareWrangler(cwd) {
+  const config = join(cwd, 'wrangler.json');
+  const emptyEnv = join(cwd, 'empty.env');
+  const {
+    name, main, compatibility_date, compatibility_flags, assets, d1_databases, r2_buckets
+  } = JSON.parse(await readFile(join(root, 'wrangler.jsonc'), 'utf8'));
+  const localConfig = {
+    name, compatibility_date, compatibility_flags,
+    main: resolve(root, main),
+    workers_dev: false,
+    preview_urls: false,
+    observability: { enabled: false },
+    assets: { ...assets, directory: resolve(root, assets.directory) },
+    d1_databases: d1_databases.map(({ binding, database_name, database_id, migrations_dir }) => ({
+      binding, database_name, database_id, migrations_dir: resolve(root, migrations_dir), remote: false
+    })),
+    r2_buckets: r2_buckets.map(({ binding, bucket_name }) => ({ binding, bucket_name, remote: false }))
+  };
+  await writeFile(emptyEnv, '', { flag: 'wx' });
+  await writeFile(config, JSON.stringify(localConfig), { flag: 'wx' });
+  return { cwd, config, emptyEnv, env: proofEnvironment(cwd), localConfig };
 }
 
 function blockedMutation(error) {
@@ -47,45 +66,46 @@ function blockedMutation(error) {
     text.includes('SQLITE_CONSTRAINT_TRIGGER');
 }
 
-function d1(persisted, statement) {
-  return wrangler(['d1', 'execute', dbName, ...persisted, '--json', '--command', statement]);
+function d1(runtime, persisted, statement) {
+  return wrangler(runtime, ['d1', 'execute', dbName, ...persisted, '--json', '--command', statement]);
 }
 
-async function d1Rows(persisted, statement) {
-  const { stdout } = await d1(persisted, statement);
+async function d1Rows(runtime, persisted, statement) {
+  const { stdout } = await d1(runtime, persisted, statement);
   return JSON.parse(stdout)[0].results;
 }
 
 const proofRows = 'SELECT learner_id, id, created_at FROM proof_event ORDER BY learner_id, id';
 
-async function checkAppendOnly(persisted, expected) {
+async function checkAppendOnly(runtime, persisted, expected) {
   const ownerId = expected.find((row) => row.learner_id === 'owner').id;
-  assert.deepEqual(await d1Rows(persisted, 'PRAGMA recursive_triggers'), [{ recursive_triggers: 0 }]);
-  await assert.rejects(d1(persisted,
+  assert.deepEqual(await d1Rows(runtime, persisted, 'PRAGMA recursive_triggers'), [{ recursive_triggers: 0 }]);
+  await assert.rejects(d1(runtime, persisted,
     `INSERT OR REPLACE INTO proof_event VALUES ('owner', '${ownerId}', 'replacement')`),
   blockedMutation);
   for (const column of ['rowid', '_rowid_', 'oid']) {
-    await assert.rejects(d1(persisted, `
+    await assert.rejects(d1(runtime, persisted, `
       INSERT OR REPLACE INTO proof_event (${column}, learner_id, id, created_at)
       VALUES (19, 'replacement-owner', 'replacement-key', 'replacement')
     `), (error) => error.code === 1 &&
       JSON.parse(error.stdout).error.text.includes(`has no column named ${column}`));
   }
-  await assert.rejects(d1(persisted,
+  await assert.rejects(d1(runtime, persisted,
     "UPDATE proof_event SET learner_id = 'changed-owner', created_at = 'changed' WHERE learner_id = 'owner'"),
   blockedMutation);
-  await assert.rejects(d1(persisted, "DELETE FROM proof_event WHERE learner_id = 'owner'"),
+  await assert.rejects(d1(runtime, persisted, "DELETE FROM proof_event WHERE learner_id = 'owner'"),
     blockedMutation);
-  assert.deepEqual(await d1Rows(persisted, proofRows), expected, 'append-only owners, keys and times');
+  assert.deepEqual(await d1Rows(runtime, persisted, proofRows), expected, 'append-only owners, keys and times');
 }
 
-async function checkMigrationUpgrade(temp) {
+async function checkMigrationUpgrade(runtime) {
+  const temp = runtime.cwd;
   const baseline = '0001_local_proof.sql';
   const baselineDir = join(temp, 'baseline-migrations');
   await mkdir(baselineDir);
   await copyFile(join(root, 'migrations', baseline), join(baselineDir, baseline));
   const baselineConfig = join(temp, 'wrangler.baseline.json');
-  const { name, compatibility_date, d1_databases } = unstable_readConfig({ config });
+  const { name, compatibility_date, d1_databases } = runtime.localConfig;
   const binding = d1_databases.find((database) => database.database_name === dbName);
   assert.ok(binding);
   await writeFile(baselineConfig, JSON.stringify({
@@ -96,23 +116,23 @@ async function checkMigrationUpgrade(temp) {
   const persisted = ['--local', '--persist-to', join(temp, 'upgrade-state')];
   const migrate = ['d1', 'migrations', 'apply', dbName, ...persisted];
   const migrationNames = 'SELECT name FROM d1_migrations ORDER BY id';
-  await wrangler(migrate, baselineConfig);
-  assert.deepEqual(await d1Rows(persisted, migrationNames), [{ name: baseline }]);
-  await d1(persisted, `
+  await wrangler(runtime, migrate, baselineConfig);
+  assert.deepEqual(await d1Rows(runtime, persisted, migrationNames), [{ name: baseline }]);
+  await d1(runtime, persisted, `
     INSERT INTO proof_event (rowid, learner_id, id, created_at) VALUES
     (19, 'owner', 'upgrade-operation', '2000-01-02T00:00:00.000Z'),
     (20, 'foreign', 'upgrade-foreign-operation', '2000-01-01T00:00:00.000Z')
   `);
-  const originals = await d1Rows(persisted, proofRows);
+  const originals = await d1Rows(runtime, persisted, proofRows);
 
-  await wrangler(migrate);
-  assert.deepEqual(await d1Rows(persisted, migrationNames), [
+  await wrangler(runtime, migrate);
+  assert.deepEqual(await d1Rows(runtime, persisted, migrationNames), [
     { name: baseline }, { name: '0002_protect_proof_event_append_only.sql' }
   ]);
-  assert.deepEqual(await d1Rows(persisted, proofRows), originals, 'upgrade preserves every original row');
-  await checkAppendOnly(persisted, originals);
-  await d1(persisted, "INSERT INTO proof_event VALUES ('foreign', 'upgrade-operation', '2000-01-03T00:00:00.000Z')");
-  assert.deepEqual(await d1Rows(persisted, proofRows), [
+  assert.deepEqual(await d1Rows(runtime, persisted, proofRows), originals, 'upgrade preserves every original row');
+  await checkAppendOnly(runtime, persisted, originals);
+  await d1(runtime, persisted, "INSERT INTO proof_event VALUES ('foreign', 'upgrade-operation', '2000-01-03T00:00:00.000Z')");
+  assert.deepEqual(await d1Rows(runtime, persisted, proofRows), [
     originals[0],
     { learner_id: 'foreign', id: 'upgrade-operation', created_at: '2000-01-03T00:00:00.000Z' },
     originals[1]
@@ -156,6 +176,14 @@ async function signingFixtures() {
   };
   const sign = (override = {}, key = trusted.privateKey, kid = keyId) =>
     new SignJWT({ ...standard, ...override }).setProtectedHeader({ alg: 'RS256', kid }).sign(key);
+  const ambient = async (kid) => {
+    const key = await generateKeyPair('RS256', { extractable: true });
+    const publicKey = { ...await exportJWK(key.publicKey), alg: 'RS256', use: 'sig', kid };
+    return {
+      jwks: JSON.stringify({ keys: [publicKey] }),
+      token: await sign({}, key.privateKey, kid)
+    };
+  };
   const owner = await sign();
   const deny = {
     malformed: 'not-a-token',
@@ -176,7 +204,11 @@ async function signingFixtures() {
     foreignOwner: await sign({ sub: 'synthetic-other-owner' }),
     differentCase: await sign({ sub: ownerSub.toUpperCase() })
   };
-  return { jwks: JSON.stringify({ keys: [jwk] }), owner, deny };
+  return {
+    jwks: JSON.stringify({ keys: [jwk] }), owner, deny,
+    file: await ambient('disposable-dev-vars'),
+    inherited: await ambient('disposable-parent-env')
+  };
 }
 
 function testClient(origin, jwt) {
@@ -240,11 +272,7 @@ async function checkProtection(client, origin, tokens) {
     'client learner selection');
 }
 
-async function checkMedia(client, fixture, missing = false) {
-  if (missing) {
-    await expectStatus(await client(mediaPath), 404, 'missing local object');
-    return;
-  }
+async function checkMedia(client, fixture) {
   const size = fixture.length;
   const head = await expectStatus(await client(mediaPath, {
     method: 'HEAD', headers: { range: 'bytes=3-9' }
@@ -288,14 +316,35 @@ async function checkMedia(client, fixture, missing = false) {
   }
 }
 
-async function browserFlow(origin, owner) {
-  const executablePath = process.env.PROOF_BROWSER_EXECUTABLE;
-  const browser = await chromium.launch(executablePath ? { executablePath } : { channel: 'msedge' });
-  let context;
+async function browserExecutable(env, configuredPath) {
+  if (configuredPath) return { executablePath: configuredPath };
+  if (process.platform !== 'win32') return { channel: 'msedge' };
+
+  const programFiles = env['ProgramFiles(x86)'] ?? env.ProgramFiles;
+  if (programFiles) {
+    // The Edge application launcher can relaunch with the desktop profile.
+    const edgeCore = join(programFiles, 'Microsoft/EdgeCore');
+    const versions = existsSync(edgeCore) ? await readdir(edgeCore) : [];
+    const newest = versions.filter((version) => /^\d+\.\d+\.\d+\.\d+$/.test(version))
+      .sort((left, right) => right.localeCompare(left, 'en', { numeric: true }))
+      .map((version) => join(edgeCore, version, 'msedge.exe'))
+      .find((candidate) => existsSync(candidate));
+    if (newest) return { executablePath: newest };
+  }
+  throw new Error('No installed Edge Core found. Set PROOF_BROWSER_EXECUTABLE to a local Chromium executable.');
+}
+
+async function browserFlow(runtime, origin, owner, executablePath) {
+  const context = await chromium.launchPersistentContext(join(runtime.cwd, 'browser-profile'), {
+    env: runtime.env,
+    args: ['--no-proxy-server'],
+    timeout: 15_000,
+    viewport: { width: 390, height: 844 },
+    colorScheme: 'dark',
+    serviceWorkers: 'block',
+    ...await browserExecutable(runtime.env, executablePath)
+  });
   try {
-    context = await browser.newContext({
-      viewport: { width: 390, height: 844 }, colorScheme: 'dark', serviceWorkers: 'block'
-    });
     // The test browser attaches a signed assertion solely to requests for this Worker.
     const external = [];
     await context.route('**/*', (route) => {
@@ -307,7 +356,7 @@ async function browserFlow(origin, owner) {
         headers: { ...route.request().headers(), 'cf-access-jwt-assertion': owner }
       });
     });
-    const page = await context.newPage();
+    const page = context.pages()[0] ?? await context.newPage();
     page.setDefaultTimeout(10_000);
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.name));
@@ -341,7 +390,7 @@ async function browserFlow(origin, owner) {
     const audio = page.locator('audio');
     const ranged = page.waitForResponse((response) =>
       response.url() === origin + mediaPath && response.status() === 206);
-    await audio.evaluate((element) => element.play());
+    await audio.evaluate((element) => { void element.play().catch(() => undefined); });
     assert.ok((await ranged).headers()['content-range']?.startsWith('bytes '));
     await page.waitForFunction(() => {
       const element = document.querySelector('audio');
@@ -355,11 +404,10 @@ async function browserFlow(origin, owner) {
     await audio.evaluate((element) => element.pause());
     assert.deepEqual(errors, [], 'browser script errors');
     assert.deepEqual(external, [], 'browser external requests');
-    console.log(`PASS browser ${browser.version()}, 390×844, light/dark, keyboard submit, reload keeps ID/time, MP3 206, playback and seek past 8 seconds`);
+    console.log('PASS isolated Chromium browser, 390×844, light/dark, keyboard submit, reload keeps ID/time, MP3 206, playback and seek past 8 seconds');
     return { id: pendingId, createdAt: persistedTime };
   } finally {
-    await context?.close();
-    await browser.close();
+    await context.close();
   }
 }
 
@@ -385,13 +433,13 @@ async function checkAssets(client, syntheticValues) {
   }
 }
 
-async function startWorker(port, state, vars, logFile) {
-  const args = ['dev', '--config', config, '--local', '--ip', '127.0.0.1',
+async function startWorker(runtime, port, state, vars, label) {
+  const args = ['dev', '--local', '--ip', '127.0.0.1',
     '--inspector-ip', '127.0.0.1', '--inspector-port', '0', '--port', String(port),
     '--persist-to', state, '--show-interactive-dev-session=false',
     ...Object.entries(vars).flatMap(([key, value]) => ['--var', `${key}:${value}`])];
-  const child = spawn(process.execPath, [wranglerCli, ...args], {
-    cwd: root, env, windowsHide: true, detached: process.platform !== 'win32',
+  const child = spawn(process.execPath, wranglerArgs(runtime, args), {
+    cwd: runtime.cwd, env: runtime.env, windowsHide: true, detached: process.platform !== 'win32',
     stdio: ['ignore', 'pipe', 'pipe']
   });
   const closed = once(child, 'close');
@@ -401,13 +449,16 @@ async function startWorker(port, state, vars, logFile) {
   const stop = async () => {
     if (child.exitCode === null && child.signalCode === null) {
       if (process.platform === 'win32') {
-        await run('taskkill.exe', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+        const taskkill = join(runtime.env.SystemRoot ?? 'C:/Windows', 'System32/taskkill.exe');
+        await run(taskkill, ['/pid', String(child.pid), '/T', '/F'], {
+          cwd: runtime.cwd, env: runtime.env, windowsHide: true
+        });
       } else {
         process.kill(-child.pid, 'SIGTERM');
       }
     }
     await closed;
-    await writeFile(logFile, output);
+    await writeFile(join(runtime.cwd, `${label}.log`), output);
   };
   try {
     const deadline = Date.now() + 30_000;
@@ -424,42 +475,94 @@ async function startWorker(port, state, vars, logFile) {
   }
 }
 
-async function main() {
-  const tempRoot = join(root, '.local');
-  await mkdir(tempRoot, { recursive: true });
-  const temp = await mkdtemp(join(tempRoot, 'proof-'));
+async function checkTrustIsolation(runtime, port, state, origin, common, tokens) {
+  const devVars = join(runtime.cwd, '.dev.vars');
+  const fileMarker = 'synthetic-dev-vars-probe';
+  const parentMarker = 'synthetic-inherited-probe';
+  // The launcher already removed the host environment. Inject synthetic inheritance
+  // inside this private runner and exercise the same allowlist as the real launches.
+  assert.ok(!Object.hasOwn(process.env, 'ACCESS_JWKS'));
+  assert.ok(!Object.hasOwn(process.env, 'PROOF_INHERITED_MARKER'));
+  await writeFile(devVars,
+    `ACCESS_JWKS='${tokens.file.jwks}'\nPROOF_FILE_MARKER=${fileMarker}\n`, { flag: 'wx' });
+  let stopWorker;
+  try {
+    process.env.ACCESS_JWKS = tokens.inherited.jwks;
+    process.env.PROOF_INHERITED_MARKER = parentMarker;
+    process.env.CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV = 'true';
+    process.env.CLOUDFLARE_INCLUDE_PROCESS_ENV = 'true';
+    const env = proofEnvironment(runtime.cwd);
+    assert.ok(!Object.hasOwn(env, 'ACCESS_JWKS'));
+    assert.ok(!Object.hasOwn(env, 'PROOF_INHERITED_MARKER'));
+    assert.equal(env.CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV, 'false');
+    assert.equal(env.CLOUDFLARE_INCLUDE_PROCESS_ENV, 'false');
+    const challenged = { ...runtime, env };
+    const client = testClient(origin, tokens.owner);
+    const ambientTokens = [tokens.file.token, tokens.inherited.token];
+
+    stopWorker = await startWorker(challenged, port, state, common, 'unconfigured');
+    for (const token of [null, tokens.owner, ...ambientTokens]) {
+      for (const path of ['/', dataPath, actionPath, mediaPath, '/_app/version.json']) {
+        const request = path === actionPath ? append(origin) : {};
+        await emptyDenial(await client(path, { ...request, token }), 'missing explicit trust');
+      }
+    }
+    await stopWorker();
+    stopWorker = undefined;
+
+    const configured = { ...common, ACCESS_JWKS: tokens.jwks };
+    stopWorker = await startWorker(challenged, port, state, configured, 'empty-media');
+    await expectStatus(await client('/'), 200, 'explicit owner');
+    await expectStatus(await client('/_app/version.json'), 200, 'explicit owner asset');
+    await expectStatus(await client(mediaPath), 404, 'missing local object');
+    for (const token of ambientTokens) {
+      await emptyDenial(await client('/', { token }), 'ambient signer with explicit trust');
+    }
+    await stopWorker();
+    stopWorker = undefined;
+
+    for (const log of ['unconfigured', 'empty-media']) {
+      const output = await readFile(join(runtime.cwd, `${log}.log`), 'utf8');
+      assert.ok([fileMarker, parentMarker, 'Using secrets defined in', 'PROOF_FILE_MARKER',
+        'PROOF_INHERITED_MARKER'].every((value) => !output.includes(value)), 'ambient trust in log');
+    }
+    console.log('PASS disposable .dev.vars and inherited trust denied without and with explicit trust; explicit owner succeeds');
+  } finally {
+    try {
+      await stopWorker?.();
+    } finally {
+      delete process.env.ACCESS_JWKS;
+      delete process.env.PROOF_INHERITED_MARKER;
+      process.env.CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV = runtime.env.CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV;
+      process.env.CLOUDFLARE_INCLUDE_PROCESS_ENV = runtime.env.CLOUDFLARE_INCLUDE_PROCESS_ENV;
+      await unlink(devVars);
+    }
+  }
+}
+
+async function main(temp, browser) {
+  const runtime = await prepareWrangler(temp);
   const state = join(temp, 'state');
   const persisted = ['--local', '--persist-to', state];
   let stopWorker;
   try {
-    await checkMigrationUpgrade(temp);
+    await checkMigrationUpgrade(runtime);
     const fixture = nonmusicalFixture();
     const mp3 = join(temp, 'synthetic.mp3');
     await writeFile(mp3, fixture);
-    await wrangler(['d1', 'migrations', 'apply', dbName, ...persisted]);
-    await d1(persisted, `INSERT INTO proof_event VALUES ('foreign', '${foreignRow}', '2000-01-01T00:00:00.000Z')`);
+    await wrangler(runtime, ['d1', 'migrations', 'apply', dbName, ...persisted]);
+    await d1(runtime, persisted, `INSERT INTO proof_event VALUES ('foreign', '${foreignRow}', '2000-01-01T00:00:00.000Z')`);
     const tokens = await signingFixtures();
     const port = await availablePort();
     const origin = `http://127.0.0.1:${port}`;
     const common = {
       APP_ORIGIN: origin, ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience, ACCESS_OWNER_SUB: ownerSub
     };
-    const start = (vars, label) => startWorker(port, state, vars, join(temp, `${label}.log`));
+    const start = (vars, label) => startWorker(runtime, port, state, vars, label);
     const client = testClient(origin, tokens.owner);
-    stopWorker = await start(common, 'unconfigured');
-    for (const path of ['/', dataPath, actionPath, mediaPath]) {
-      const request = path === actionPath ? append(origin) : {};
-      await emptyDenial(await client(path, request), 'missing key configuration');
-    }
-    await stopWorker();
-    stopWorker = undefined;
-
+    await checkTrustIsolation(runtime, port, state, origin, common, tokens);
     const configured = { ...common, ACCESS_JWKS: tokens.jwks };
-    stopWorker = await start(configured, 'empty-media');
-    await checkMedia(client, fixture, true);
-    await stopWorker();
-    stopWorker = undefined;
-    await wrangler([
+    await wrangler(runtime, [
       'r2', 'object', 'put', 'trki-local-fixtures/proof/nonmusical.mp3', ...persisted,
       '--file', mp3, '--content-type', 'audio/mpeg'
     ]);
@@ -471,7 +574,7 @@ async function main() {
     assert.ok(initialBody.includes('"entries"') && !initialBody.includes(foreignRow));
     console.log('PASS missing trust configuration, access denial matrix, alternate routes and origin, CSRF, scoped data');
 
-    const row = await browserFlow(origin, tokens.owner);
+    const row = await browserFlow(runtime, origin, tokens.owner, browser);
     const replay = await expectStatus(await client(actionPath,
       append(origin, row.id, { accept: 'text/html' })), 303, 'native form replay');
     assert.equal(replay.headers.get('location'), '/');
@@ -490,7 +593,7 @@ async function main() {
 
     await stopWorker();
     stopWorker = undefined;
-    await checkAppendOnly(persisted, [
+    await checkAppendOnly(runtime, persisted, [
       { learner_id: 'foreign', id: foreignRow, created_at: '2000-01-01T00:00:00.000Z' },
       { learner_id: 'owner', id: row.id, created_at: row.createdAt }
     ]);
@@ -506,21 +609,19 @@ async function main() {
     stopWorker = undefined;
     for (const log of ['unconfigured', 'empty-media', 'primary', 'restart']) {
       const output = await readFile(join(temp, `${log}.log`), 'utf8');
-      assert.ok([tokens.owner, ...Object.values(tokens.deny), row.id, foreignRow].every((value) =>
-        !output.includes(value)), 'assertion or persisted identifier in Wrangler request logs');
+      assert.ok([tokens.owner, tokens.jwks, tokens.file.token, tokens.file.jwks,
+        tokens.inherited.token, tokens.inherited.jwks, ...Object.values(tokens.deny), row.id, foreignRow]
+        .every((value) => !output.includes(value)), 'trust material or persisted identifier in Wrangler logs');
     }
     console.log('PASS Wrangler request logs contain no fixture assertions or persisted row IDs');
   } finally {
-    try {
-      await stopWorker?.();
-    } finally {
-      if (process.env.PROOF_KEEP_STATE === '1') {
-        console.log(`Local diagnostics retained in .local/${temp.split(/[\\/]/).at(-1)}`);
-      } else {
-        await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-      }
-    }
+    await stopWorker?.();
   }
 }
 
-await main();
+const [sandbox, browser] = process.argv.slice(2);
+assert.ok(sandbox, 'Run the proof through npm run proof');
+assert.equal(process.env.HOME, join(sandbox, 'profile'), 'Use the isolated proof launcher');
+const sandboxRoot = await realpath(sandbox);
+assert.equal(await realpath(process.cwd()), sandboxRoot, 'Run the proof through npm run proof');
+await main(sandboxRoot, browser);

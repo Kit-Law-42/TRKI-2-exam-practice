@@ -15,7 +15,7 @@
   "scripts": {
     "build": "vite build",
     "check": "wrangler types --include-env=false && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
-    "proof": "node scripts/proof.mjs"
+    "proof": "node scripts/proof-launch.mjs"
   },
   "dependencies": {
     "drizzle-orm": "0.45.4",

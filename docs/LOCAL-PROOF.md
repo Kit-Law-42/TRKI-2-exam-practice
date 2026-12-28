@@ -2,37 +2,39 @@
 
 The proof runs a built SvelteKit Worker with Cloudflare Static Assets, a D1 migration and a private R2 MP3. The UI shows synthetic append-only records and a browser player. It exercises part of the privacy acceptance case and leaves Phase 1 acceptance open.
 
-## Run from the repository root
+## Verify from a clean snapshot
 
-Use Node.js 24.24.0 and npm 11.21.3. On Windows, use `npm.cmd` if PowerShell script execution is disabled. The browser check defaults to a locally installed Microsoft Edge in a fresh headless context. Set `PROOF_BROWSER_EXECUTABLE` to an installed Chromium-compatible browser executable to use that browser. Browser binaries are supplied locally.
+Export the candidate commit with `git archive` and extract it into a fresh directory. Run from that snapshot with a temporary home and an environment that contains only the system and toolchain values needed for the checks. Use empty npm user and global config files and an already populated local package cache for offline installation.
+
+Use Node.js 24.24.0 and npm 11.21.3. On Windows, use `npm.cmd` if PowerShell script execution is disabled. The browser check uses a fresh headless profile with locally installed Microsoft Edge. On Windows it opens the installed Edge Core executable directly to preserve the isolated launch. Set `PROOF_BROWSER_EXECUTABLE` to an installed Chromium-compatible browser if Edge Core is unavailable or you want to use another browser.
 
 ```powershell
 $env:WRANGLER_SEND_METRICS = 'false'
 $env:WRANGLER_HIDE_BANNER = 'true'
-npm.cmd ci --no-fund --no-audit --ignore-scripts
+npm.cmd ci --offline --no-fund --no-audit --ignore-scripts
 npm.cmd run check
 npm.cmd run build
 npm.cmd run proof
-npm.cmd audit --audit-level=moderate
-git diff --check
 ```
 
-In shells other than PowerShell, export the two variables and call `npm`. On Windows, the pinned portable Node ZIP from [Node.js releases](https://nodejs.org/dist/v24.24.0/) can be verified against its published SHA-256, extracted under the ignored `.local/` directory and added to the current shell's path.
+In shells other than PowerShell, export the two variables and call `npm`. Run `git diff --check` separately in the Git worktree. On Windows, the pinned portable Node ZIP from [Node.js releases](https://nodejs.org/dist/v24.24.0/) can be verified against its published SHA-256, extracted under the ignored `.local/` directory and added to the current shell's path.
 
-The proof script starts Wrangler with `--local --ip 127.0.0.1 --persist-to <isolated-state>` on a temporary loopback port. It applies `wrangler d1 migrations apply trki-local-foundation --local`, inserts a synthetic foreign-scope sentinel through the local CLI, and seeds R2 through `wrangler r2 object put trki-local-fixtures/proof/nonmusical.mp3 --local` with that same persistence directory. A second isolated store starts with only migration `0001` and two populated rows before applying the current migrations. The script generates 12 seconds of deterministic low-amplitude noise and encodes it to MP3 for each run. JWT signing keys are created per run in Node memory. Playwright attaches the signed application assertion to requests for the loopback Worker inside its isolated browser context.
+The launcher creates an OS temporary directory for the proof's working directory, home, configuration, logs and stores. It starts the harness, Wrangler CLI and browser with an environment allowlist. Every Wrangler invocation uses a generated local configuration and an explicitly empty `--env-file`. Only paths to the built Worker, static assets and checked-in migrations point back to the repository. The harness supplies only the synthetic Access settings it needs to each Worker process.
+
+The proof starts Wrangler with `--local --ip 127.0.0.1 --persist-to <isolated-state>` on a temporary loopback port. It applies `wrangler d1 migrations apply trki-local-foundation --local`, inserts a synthetic foreign-scope sentinel through the local CLI, and seeds R2 through `wrangler r2 object put trki-local-fixtures/proof/nonmusical.mp3 --local` with that same persistence directory. A second isolated store starts with only migration `0001` and two populated rows before applying the current migrations. The script encodes 12 seconds of deterministic low-amplitude noise to MP3. JWT signing keys are created per run in Node memory. Playwright attaches a signed application assertion only to requests for the loopback Worker inside its fresh browser context.
 
 ## Expected observations
 
 | Check | Expected outcome |
 | --- | --- |
-| Access and isolation | An owner assertion works. Missing or invalid assertions and valid foreign identities receive empty `403` responses with `Cache-Control: no-store` on page, data, form action, static and media requests. This includes encoded paths, HEAD and targeted SvelteKit action requests. Clearing trust configuration also closes the gate. |
+| Access and isolation | The explicitly configured owner assertion works. Missing or invalid assertions and valid foreign identities receive empty `403` responses with `Cache-Control: no-store` on page, data, form action, static and media requests. This includes encoded paths, HEAD and targeted SvelteKit action requests. The harness also writes a disposable `.dev.vars` beside its generated config and adds an independently signed synthetic key to the proof runner's environment. Both matching assertions are denied with and without explicitly configured trust. The explicit owner succeeds when configured. |
 | CSRF | Exact configured origin is required for writes, and browser Fetch Metadata must agree when present. Foreign, missing and opaque origins and cross-origin preflight receive `403`. The app rejects a learner field in action input. |
 | Browser | At 390 × 844, the Cantonese UI fits the viewport in dark mode. Tab and Enter append one row, and reload shows the same row ID and timestamp. Playback works with light mode enabled, receives a ranged response, and advances past a seek to eight seconds. Browser requests stay on the loopback origin. |
 | D1 | CLI inspection after stopping the Worker shows only the synthetic foreign sentinel and the one owner row. Native and enhanced replays return success with the original row. With recursive triggers disabled, a conflicting `INSERT OR REPLACE`, explicit `rowid` replacement through any alias, update and delete all fail. A fresh Worker process on the same state reads the original owner row, with the same ID and timestamp. The separate `0001` upgrade preserves both owners, operation IDs and timestamps, passes the same mutation checks and allows an insert under a different owner with the same operation ID. |
 | R2 | A missing object yields `404`. A full GET matches the generated bytes. HEAD sends full length and no body. A single satisfiable range sends byte-for-byte slices with `206`, `Content-Range`, `Content-Length`, `Accept-Ranges: bytes` and `audio/mpeg`. An unsatisfiable range sends empty `416` with `Content-Range: bytes */<size>`. The original bytes remain after restart. |
 | Build output and logs | The authorized version asset is served through Static Assets. Client output contains no stored row identifiers, application assertions, signer configuration, HTML prerenders, data exports or MP3. Direct requests for the Worker module, migration and bucket object key return `404` for the owner. Captured Wrangler output contains no assertions or stored row IDs. |
 
-Each run stops its Wrangler child processes, closes the browser and removes its unique `.local/proof-*` directory. To retain local Wrangler diagnostics and the synthetic stores for a failed check, set `PROOF_KEEP_STATE=1` for that run. Remove the exact retained directory after inspection. A later run always creates a fresh directory.
+Each run stops its Wrangler child processes, closes the browser and removes its unique OS temporary directory. To retain local Wrangler diagnostics and the synthetic stores for a failed check, set `PROOF_KEEP_STATE=1` for that run. The launcher prints the retained path. Remove that exact directory after inspection. A later run always creates a fresh directory.
 
 ## Runtime configuration
 
