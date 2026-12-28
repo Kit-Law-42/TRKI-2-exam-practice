@@ -58,3 +58,7 @@ The following are proposed implementation policies or questions for confirmation
 | OD06 | Prove playback checkpoint verification and resume on supported browsers. Confirm recovery mechanism, treatment of non-final interruptions in any multi-play ruleset and handling if a checkpoint cannot be verified. | Tech Lead and QA before Phase 2 mock acceptance. |
 | OD07 | Choose the LLM provider/model, grading schema and rubric versions, provider retention settings, timeout/recovery policy and rubric calibration process. | Kakit and Tech Lead before Phase 2 grading, and before Phase 1 validation for any model used on seeds. |
 | OD08 | Pick the Cloudflare framework path and private authentication mechanism. Confirm account limits, costs, data location and retention. Domain is optional. | Kakit and Tech Lead before the relevant scaffold and deployment work. |
+
+### OD08 local proof
+
+The approved local proof uses SvelteKit on Workers with Static Assets and a server-verified Access application assertion. The exact signed subject maps to one internal learner. Wrangler supplies isolated D1 and R2, and the verification harness supplies synthetic records, test media and ephemeral signing keys. The [local verification guide](LOCAL-PROOF.md) records setup and scope. The account and deployment decisions in OD08 remain open.

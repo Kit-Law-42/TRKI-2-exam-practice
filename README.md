@@ -19,4 +19,8 @@ Kakit confirmed TRKI-2 (ТРКИ-II, B2): лексика и грамматика
 
 - Phase 1 delivers reviewed content, grammar, reading and listening practice, a mistake book and dashboard.
 - Phase 2 adds writing, typed speaking, daily SM-2 reviews for mistakes and vocabulary, and a timed TRKI-2-style mock.
-- All [Phase 1 and 2 acceptance criteria](docs/TASKS.md) pass. This repository stage specifies requirements and architecture. Setup commands and environment variables belong in the README once the app is built, with one-command deployment as the goal.
+- All [Phase 1 and 2 acceptance criteria](docs/TASKS.md) pass.
+
+## OD08 local proof
+
+The [local verification guide](docs/LOCAL-PROOF.md) covers the SvelteKit Worker, loopback Wrangler run, synthetic Access assertions, isolated D1 and R2 fixtures, and cleanup. It exercises the foundation ahead of Phase 1 acceptance.

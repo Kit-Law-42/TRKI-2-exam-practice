@@ -1,0 +1,32 @@
+{
+  "name": "trki-local-foundation",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "imports": { "#lib/*": "./src/lib/*.ts" },
+  "engines": { "node": ">=24.24.0 <25" },
+  "packageManager": "npm@11.21.3",
+  "scripts": {
+    "build": "vite build",
+    "check": "wrangler types --include-env=false && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+    "proof": "node scripts/proof.mjs"
+  },
+  "dependencies": {
+    "drizzle-orm": "0.45.4",
+    "jose": "6.3.1"
+  },
+  "devDependencies": {
+    "@breezystack/lamejs": "1.2.7",
+    "@opentelemetry/api": "1.10.0",
+    "@sveltejs/adapter-cloudflare": "10.1.0",
+    "@sveltejs/kit": "3.7.0",
+    "@sveltejs/vite-plugin-svelte": "7.4.0",
+    "@types/node": "24.19.5",
+    "playwright-core": "1.66.1",
+    "svelte": "5.63.0",
+    "svelte-check": "4.8.2",
+    "typescript": "6.0.3",
+    "vite": "8.4.6",
+    "wrangler": "4.177.0"
+  }
+}
